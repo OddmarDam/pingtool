@@ -4,6 +4,7 @@ Windows only. Pure standard library: pings through the Windows ICMP API
 (IcmpSendEcho, no admin rights needed) and checks a few TCP ports.
 """
 
+import asyncio
 import ctypes
 import ctypes.wintypes as w
 import ipaddress
@@ -12,6 +13,7 @@ import os
 import queue
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -113,6 +115,174 @@ def reverse_name(ip):
         return socket.gethostbyaddr(ip)[0]
     except OSError:
         return ""
+
+
+# --------------------------------------------------------------------- port scan
+
+SERVICE_NAMES = {
+    21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http", 81: "http-alt",
+    88: "kerberos", 110: "pop3", 111: "rpcbind", 135: "msrpc", 139: "netbios", 143: "imap",
+    389: "ldap", 443: "https", 445: "smb", 465: "smtps", 515: "lpd", 548: "afp", 554: "rtsp",
+    587: "smtp-submission", 631: "ipp", 636: "ldaps", 873: "rsync", 993: "imaps", 995: "pop3s",
+    1080: "socks", 1194: "openvpn", 1400: "sonos", 1433: "mssql", 1521: "oracle", 1723: "pptp",
+    1880: "node-red", 1883: "mqtt", 2049: "nfs", 2375: "docker", 2376: "docker-tls",
+    3000: "http-dev/grafana", 3128: "squid", 3306: "mysql", 3389: "rdp", 3478: "stun",
+    5000: "synology-dsm", 5001: "synology-dsm-tls", 5060: "sip", 5432: "postgresql",
+    5555: "adb", 5900: "vnc", 5901: "vnc-1", 6053: "esphome", 6379: "redis", 6443: "kubernetes",
+    7443: "https-alt", 8000: "http-alt", 8006: "proxmox", 8008: "http-alt", 8009: "ajp",
+    8080: "http-proxy", 8081: "http-alt", 8086: "influxdb", 8088: "http-alt", 8096: "jellyfin",
+    8123: "home-assistant", 8181: "http-alt", 8200: "vault", 8384: "syncthing", 8443: "https-alt",
+    8883: "mqtt-tls", 8888: "http-alt", 9000: "http-alt/portainer", 9090: "cockpit/prometheus",
+    9091: "transmission", 9100: "printer", 9200: "elasticsearch", 9443: "https-alt",
+    10000: "webmin", 11434: "ollama", 27017: "mongodb", 32400: "plex",
+}
+COMMON_PORTS = sorted(SERVICE_NAMES)
+PORT_PRESETS = {
+    f"Common ({len(COMMON_PORTS)} ports)": COMMON_PORTS,
+    "Well-known (1-1024)": range(1, 1025),
+    "All (1-65535)": range(1, 65536),
+}
+# Windows waits ~2 s before reporting a closed port (it retries after the RST),
+# so speed comes from many connects in flight at once rather than a short timeout.
+PORT_SCAN_CONCURRENCY = 2000
+PORT_SCAN_TIMEOUT_S = 0.5  # raised for slow hosts, see PortScanWindow.timeout()
+DETECT_WORKERS = 32
+DETECT_TIMEOUT_S = 1.5
+
+
+def parse_ports(text):
+    """A preset name, or ports and ranges like '22, 80, 8000-8100'."""
+    text = text.strip()
+    if text in PORT_PRESETS:
+        return list(PORT_PRESETS[text])
+    ports = set()
+    for token in text.replace(",", " ").split():
+        try:
+            first, _, last = token.partition("-")
+            a, b = int(first), int(last or first)
+        except ValueError:
+            raise ValueError(f"'{token}' is not a port or a range like 8000-8100") from None
+        if not 1 <= a <= b <= 65535:
+            raise ValueError(f"'{token}': ports go from 1 to 65535")
+        ports.update(range(a, b + 1))
+    if not ports:
+        raise ValueError("Enter ports, e.g. 22, 80, 8000-8100, or pick a preset")
+    return sorted(ports)
+
+
+def service_name(port):
+    if port in SERVICE_NAMES:
+        return SERVICE_NAMES[port]
+    try:
+        return socket.getservbyport(port, "tcp")
+    except OSError:
+        return ""
+
+
+def _recv(sock, size=4096):
+    try:
+        return sock.recv(size)
+    except OSError:
+        return b""
+
+
+def _http_head(sock, ip):
+    """Send a HEAD request; return 'status · server' or None if it isn't HTTP."""
+    sock.sendall(f"HEAD / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: pingtool\r\n\r\n".encode())
+    data = b""
+    while len(data) < 8192 and b"\r\n\r\n" not in data:
+        chunk = _recv(sock)
+        if not chunk:
+            break
+        data += chunk
+    if not data.startswith(b"HTTP/"):
+        return None
+    lines = data.decode("latin-1").split("\r\n")
+    status = lines[0].split(" ", 1)[1] if " " in lines[0] else lines[0]
+    server = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("server:")), "")
+    return f"{status} · {server}" if server else status
+
+
+def _describe_banner(data):
+    """('ssh'|'banner', text) for a greeting; binary greetings become a hex preview."""
+    line = data.split(b"\n")[0].strip()
+    text = line.decode("utf-8", "replace")
+    if line and all(ch.isprintable() for ch in text):
+        return ("ssh" if text.startswith("SSH-") else "banner"), text[:160]
+    if len(data) >= 9 and data[3] == 0x04 and data[5:9] == b"\0\0\0\0":  # SETTINGS frame on stream 0
+        return "banner", "HTTP/2 without TLS (h2c), often gRPC"
+    return "banner", f"binary greeting, {len(data)} bytes: {data[:16].hex(' ')}"
+
+
+def _tls_context():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # we only want to know what answers, not trust it
+    try:  # let old devices (printers, switches) with TLS 1.0 answer too
+        ctx.minimum_version = ssl.TLSVersion.TLSv1
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    except (ValueError, ssl.SSLError):
+        pass
+    return ctx
+
+
+def detect_service(ip, port, timeout=DETECT_TIMEOUT_S):
+    """Work out what listens on an open port.
+
+    Returns (kind, detail): kind is 'http', 'https', 'tls', 'ssh', 'banner' or ''.
+    1. Services that speak first (SSH, FTP, SMTP, ...) send a greeting line.
+    2. Otherwise try a TLS handshake, then HEAD inside it. This comes before plain
+       HTTP because many HTTPS servers also answer plain HTTP (with a 400 error).
+    3. Otherwise send an HTTP HEAD request in plain text.
+    """
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            s.settimeout(0.8)
+            banner = _recv(s, 512)
+            if banner:
+                return _describe_banner(banner)
+    except OSError:
+        pass
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as raw:
+            with _tls_context().wrap_socket(raw) as s:
+                version = s.version()
+                detail = _http_head(s, ip)
+                return ("https", detail) if detail is not None else ("tls", f"TLS ({version})")
+    except OSError:
+        pass
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            detail = _http_head(s, ip)
+            if detail is not None:
+                return "http", detail
+    except OSError:
+        pass
+    return "", ""
+
+
+async def _scan_ports_async(ip, ports, timeout, stop_flag, on_open, on_checked):
+    sem = asyncio.Semaphore(PORT_SCAN_CONCURRENCY)
+
+    async def one(port):
+        async with sem:
+            if stop_flag.is_set():
+                return
+            try:
+                _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout)
+                writer.close()
+                on_open(port)
+            except (OSError, asyncio.TimeoutError):
+                pass
+            finally:
+                on_checked()
+
+    await asyncio.gather(*(one(p) for p in ports))
+
+
+def scan_ports(ip, ports, timeout, stop_flag, on_open, on_checked):
+    """TCP connect scan. Calls on_open(port) for each open port, from this thread."""
+    asyncio.run(_scan_ports_async(ip, ports, timeout, stop_flag, on_open, on_checked))
 
 
 # ------------------------------------------------------------------- target parsing
@@ -277,7 +447,8 @@ class App:
         self.btn_ssh = ttk.Button(bottom, text="SSH (Terminal)", command=lambda: self.ssh(wsl=False))
         self.btn_wsl = ttk.Button(bottom, text="SSH (WSL)", command=lambda: self.ssh(wsl=True))
         self.btn_web = ttk.Button(bottom, text="Open web page", command=self.open_web)
-        for b in (self.btn_ssh, self.btn_wsl, self.btn_web):
+        self.btn_ports = ttk.Button(bottom, text="Scan ports…", command=self.scan_ports)
+        for b in (self.btn_ssh, self.btn_wsl, self.btn_web, self.btn_ports):
             b.pack(side="left", padx=(0, 6))
         self.status = tk.StringVar(value="Enter a subnet, range (192.168.1.10-50), IPs or hostnames and press Scan.")
         ttk.Label(root, textvariable=self.status, padding=(8, 0, 8, 8), foreground="#555").pack(fill="x")
@@ -412,20 +583,47 @@ class App:
         self.btn_ssh.config(state=ssh_state)
         self.btn_wsl.config(state=ssh_state)
         self.btn_web.config(state="normal" if info and info["web"] else "disabled")
+        self.btn_ports.config(state="normal" if ip else "disabled")
 
     def ssh_target(self, ip):
         user = self.ssh_user.get().strip()
         return f"{user}@{ip}" if user else ip
 
-    def ssh(self, wsl, ip=None):
+    def ssh(self, wsl, ip=None, port=SSH_PORT):
         ip = ip or self.selected()[0]
         if not ip:
             return
         target = self.ssh_target(ip)
+        args = [target] if port == SSH_PORT else ["-p", str(port), target]
+        title = f"ssh {target}" + ("" if port == SSH_PORT else f" -p {port}")
         if wsl:
-            open_in_terminal(["wsl.exe", "-e", "ssh", target], f"ssh {target} (WSL)")
+            open_in_terminal(["wsl.exe", "-e", "ssh", *args], f"{title} (WSL)")
         else:
-            open_in_terminal(["ssh.exe", target], f"ssh {target}")
+            open_in_terminal(["ssh.exe", *args], title)
+
+    def scan_ports(self, ip=None):
+        ip = ip or self.selected()[0]
+        if ip:
+            PortScanWindow(self, ip)
+
+    def learn_port(self, ip, port, kind):
+        """A port scan found SSH or a web server: offer it from the main window too."""
+        info = self.hosts.get(ip)
+        if not info:
+            return
+        if kind == "ssh" and port == SSH_PORT:
+            info["ssh"] = True
+        elif kind in ("http", "https"):
+            if (port, kind) in info["web"]:
+                return
+            # Replace a guessed scheme (443 = https) with what actually answered.
+            web = [(p, s) for p, s in info["web"] if p != port] + [(port, kind)]
+            order = [p for p, _ in WEB_PORTS]
+            web.sort(key=lambda ps: (order.index(ps[0]) if ps[0] in order else len(order), ps[0]))
+            info["web"] = web
+        else:
+            return
+        self.add_host(ip, info)
 
     def web_url(self, ip, port, scheme):
         default = 443 if scheme == "https" else 80
@@ -480,6 +678,7 @@ class App:
         else:
             m.add_command(label="No web page found", state="disabled")
         m.add_separator()
+        m.add_command(label="Scan ports…", command=lambda: self.scan_ports(ip))
         m.add_command(label="Continuous ping in terminal",
                       command=lambda: open_in_terminal(["ping.exe", "-t", ip], f"ping {ip}"))
         m.add_command(label="Ping again", command=lambda: self.ping_again(ip))
@@ -506,6 +705,204 @@ class App:
         self.stop_flag.set()
         self.save()
         self.root.destroy()
+
+
+class PortScanWindow:
+    """TCP connect scan of one host, with optional service detection."""
+
+    def __init__(self, app, ip):
+        self.app, self.ip = app, ip
+        self.events = queue.Queue()
+        self.stop_flag = threading.Event()
+        self.running = False
+        self.found = {}  # port -> (kind, detail)
+        name = app.hosts.get(ip, {}).get("name", "")
+
+        self.win = tk.Toplevel(app.root)
+        self.win.title(f"Ports – {ip}" + (f" ({name})" if name else ""))
+        self.win.geometry(app.cfg.get("ports_geometry", "640x420"))
+        self.win.minsize(480, 260)
+
+        top = ttk.Frame(self.win, padding=(8, 8, 8, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="Ports:").pack(side="left")
+        history = app.cfg.get("port_history", [])
+        values = list(PORT_PRESETS) + [h for h in history if h not in PORT_PRESETS]
+        self.spec = tk.StringVar(value=app.cfg.get("port_spec", values[0]))
+        box = ttk.Combobox(top, textvariable=self.spec, values=values)
+        box.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        box.bind("<Return>", lambda e: self.toggle())
+        self.detect = tk.BooleanVar(value=app.cfg.get("detect", True))
+        ttk.Checkbutton(top, text="Detect services", variable=self.detect).pack(side="left", padx=(0, 6))
+        self.btn = ttk.Button(top, text="Scan", width=8, command=self.toggle)
+        self.btn.pack(side="left")
+
+        mid = ttk.Frame(self.win, padding=(8, 0, 8, 0))
+        mid.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(mid, columns=("port", "service", "detail"), show="headings",
+                                 selectmode="browse")
+        for key, title, width in (("port", "Port", 70), ("service", "Service", 140),
+                                  ("detail", "What answered", 380)):
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=width, stretch=key == "detail",
+                             anchor="center" if key == "port" else "w")
+        scroll = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self.default_action())
+        self.tree.bind("<Return>", lambda e: self.default_action())
+        self.tree.bind("<Button-3>", self.show_menu)
+
+        self.status = tk.StringVar(value="")
+        ttk.Label(self.win, textvariable=self.status, padding=8, foreground="#555").pack(fill="x")
+        self.menu = tk.Menu(self.win, tearoff=False)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.after(50, self.drain)
+        self.toggle()
+
+    def toggle(self):
+        if self.running:
+            self.stop_flag.set()
+            self.status.set("Stopping…")
+            return
+        try:
+            ports = parse_ports(self.spec.get())
+        except ValueError as e:
+            self.status.set(str(e))
+            return
+        self.remember(self.spec.get().strip())
+        self.stop_flag.clear()
+        self.running = True
+        self.btn.config(text="Stop")
+        self.tree.delete(*self.tree.get_children())
+        self.found.clear()
+        self.total, self.checked = len(ports), 0
+        self.started = time.monotonic()
+        threading.Thread(target=self.worker, args=(ports, self.detect.get()), daemon=True).start()
+
+    def timeout(self):
+        """0.5 s on the LAN; more for hosts that are slow to answer ping (VPN, ZeroTier)."""
+        ms = self.app.hosts.get(self.ip, {}).get("ms")
+        return max(PORT_SCAN_TIMEOUT_S, 4 * ms / 1000) if ms else PORT_SCAN_TIMEOUT_S
+
+    def worker(self, ports, detect):
+        def identify(port):
+            kind, detail = detect_service(self.ip, port)
+            self.events.put(("open", (port, kind, detail or "no answer to HTTP, TLS or banner probes")))
+
+        with ThreadPoolExecutor(max_workers=DETECT_WORKERS) as pool:
+            def on_open(port):
+                self.events.put(("open", (port, "", "…" if detect else "")))
+                if detect:
+                    pool.submit(identify, port)
+
+            try:
+                scan_ports(self.ip, ports, self.timeout(), self.stop_flag, on_open,
+                           lambda: self.events.put(("progress", None)))
+            except Exception as e:  # e.g. out of sockets; report instead of hanging
+                self.events.put(("open", (0, "", f"Scan failed: {e}")))
+        self.events.put(("done", None))
+
+    def drain(self):
+        if not self.win.winfo_exists():
+            return
+        try:
+            while True:
+                kind, data = self.events.get_nowait()
+                if kind == "progress":
+                    self.checked += 1
+                elif kind == "open":
+                    self.show_port(*data)
+                elif kind == "done":
+                    self.running = False
+                    self.btn.config(text="Scan")
+                    took = time.monotonic() - self.started
+                    stopped = f" (stopped after {self.checked})" if self.stop_flag.is_set() else ""
+                    self.status.set(f"{len(self.found)} open of {self.total} ports checked "
+                                    f"in {took:.1f} s{stopped}. Double-click to open; right-click for more.")
+        except queue.Empty:
+            pass
+        if self.running:
+            self.status.set(f"Scanning… {self.checked}/{self.total} checked, {len(self.found)} open")
+        self.win.after(50, self.drain)
+
+    def show_port(self, port, kind, detail):
+        self.found[port] = (kind, detail)
+        known = service_name(port)
+        if kind in ("http", "https", "ssh"):
+            service = kind if known in ("", kind) else f"{kind} ({known})"
+        elif kind == "tls":
+            service = f"tls ({known})" if known else "tls"
+        else:
+            service = known
+        values = (port, service, detail)
+        iid = str(port)
+        if self.tree.exists(iid):
+            self.tree.item(iid, values=values)
+        else:
+            index = sum(1 for other in self.tree.get_children() if int(other) < port)
+            self.tree.insert("", index, iid=iid, values=values)
+        if kind:
+            self.app.learn_port(self.ip, port, kind)
+
+    def selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None, ""
+        port = int(sel[0])
+        return port, self.found.get(port, ("", ""))[0]
+
+    def open_url(self, port, scheme):
+        webbrowser.open(self.app.web_url(self.ip, port, scheme))
+
+    def default_action(self):
+        port, kind = self.selected()
+        if port is None:
+            return
+        if kind in ("http", "https"):
+            self.open_url(port, kind)
+        elif kind == "ssh":
+            self.app.ssh(False, self.ip, port)
+
+    def show_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        port, kind = self.selected()
+        m = self.menu
+        m.delete(0, "end")
+        for scheme in ("http", "https"):
+            url = self.app.web_url(self.ip, port, scheme)
+            m.add_command(label=f"Open {url}", command=lambda s=scheme: self.open_url(port, s))
+        m.add_separator()
+        m.add_command(label=f"SSH (Terminal) on port {port}", command=lambda: self.app.ssh(False, self.ip, port))
+        m.add_command(label=f"SSH (WSL) on port {port}", command=lambda: self.app.ssh(True, self.ip, port))
+        m.add_separator()
+        m.add_command(label="Copy ip:port", command=lambda: self.copy(f"{self.ip}:{port}"))
+        m.add_command(label="Copy line", command=lambda: self.copy(
+            "  ".join(str(v) for v in self.tree.item(iid, "values"))))
+        m.tk_popup(event.x_root, event.y_root)
+
+    def copy(self, text):
+        self.win.clipboard_clear()
+        self.win.clipboard_append(text)
+
+    def remember(self, spec):
+        cfg = self.app.cfg
+        cfg["port_spec"] = spec
+        cfg["detect"] = self.detect.get()
+        if spec not in PORT_PRESETS:
+            cfg["port_history"] = [spec] + [h for h in cfg.get("port_history", []) if h != spec][:9]
+        self.app.save()
+
+    def close(self):
+        self.stop_flag.set()
+        self.app.cfg["ports_geometry"] = self.win.geometry()
+        self.app.cfg["detect"] = self.detect.get()
+        self.app.save()
+        self.win.destroy()
 
 
 def main():

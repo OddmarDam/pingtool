@@ -21,6 +21,14 @@ It needs only Python 3 with Tkinter (the standard Windows installer has it).
   choose another one, run a continuous ping in a terminal, ping again or copy
   the IP.
 - Double-click a row to open its web page, or SSH if it has no web page.
+- **Scan ports…** (button or right-click) opens a port scan of the selected
+  host, like a basic `nmap -sT -sV`. Pick a preset (common ports, 1-1024, all
+  65535) or type ports and ranges (`22, 80, 8000-8100`). With **Detect
+  services** on, each open port is identified: the greeting line of services
+  that talk first (SSH, FTP, SMTP), otherwise TLS and/or an HTTP `HEAD` request,
+  showing the status and `Server` header. Double-click a port to open it in the
+  browser or SSH to it; right-click for http/https/SSH on any port. Web servers
+  found this way are added to the host's "Open web page" choices.
 - **Also find hosts that block ping:** Windows PCs drop ping by default. With
   this on, hosts that don't answer are also checked on the SSH and web ports.
   This is slower.
@@ -34,3 +42,9 @@ Pings go through the Windows ICMP API (`IcmpSendEcho` in `iphlpapi.dll`), so no
 admin rights are needed and no `ping.exe` processes are started. 128 hosts are
 checked at a time; a /24 takes about 2 seconds. Port checks are plain TCP
 connects with a 0.6 second timeout.
+
+The port scan is a full TCP connect (no raw packets, so no admin rights or
+Npcap). Windows takes about 2 seconds to report a closed port because it
+retries after the RST, so the scan keeps 2000 connects in flight with asyncio
+and a 0.5 second timeout (longer for hosts with a slow ping). All 65535 ports
+on a LAN host take about 18 seconds.
