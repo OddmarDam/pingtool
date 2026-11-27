@@ -1,21 +1,24 @@
+#!/usr/bin/env python3
 """Ping Tool: find live hosts on a subnet, then SSH to them or open their web page.
 
-Windows only. Pure standard library: pings through the Windows ICMP API
-(IcmpSendEcho, no admin rights needed) and checks a few TCP ports.
+Windows and Linux. Pure standard library: pings through the Windows ICMP API
+(IcmpSendEcho) or a Linux unprivileged ICMP socket, so no admin rights are
+needed, and checks a few TCP ports.
 """
 
 import asyncio
 import ctypes
-import ctypes.wintypes as w
 import ipaddress
 import json
 import os
 import queue
+import select
 import shutil
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -25,7 +28,12 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 APP_NAME = "Ping Tool"
-CONFIG_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "pingtool", "config.json")
+IS_WINDOWS = sys.platform == "win32"
+if IS_WINDOWS:
+    _CONFIG_DIR = os.environ.get("APPDATA", os.path.expanduser("~"))
+else:
+    _CONFIG_DIR = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+CONFIG_PATH = os.path.join(_CONFIG_DIR, "pingtool", "config.json")
 MAX_HOSTS = 4096
 WORKERS = 128
 PING_TIMEOUT_MS = 800
@@ -40,60 +48,122 @@ CREATE_NEW_CONSOLE = 0x00000010
 # --------------------------------------------------------------------------- ICMP
 
 
-class IP_OPTION_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("Ttl", ctypes.c_ubyte),
-        ("Tos", ctypes.c_ubyte),
-        ("Flags", ctypes.c_ubyte),
-        ("OptionsSize", ctypes.c_ubyte),
-        ("OptionsData", ctypes.c_void_p),
-    ]
-
-
-class ICMP_ECHO_REPLY(ctypes.Structure):
-    _fields_ = [
-        ("Address", ctypes.c_ulong),
-        ("Status", ctypes.c_ulong),
-        ("RoundTripTime", ctypes.c_ulong),
-        ("DataSize", ctypes.c_ushort),
-        ("Reserved", ctypes.c_ushort),
-        ("Data", ctypes.c_void_p),
-        ("Options", IP_OPTION_INFORMATION),
-    ]
-
-
-_iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
-_iphlpapi.IcmpCreateFile.restype = w.HANDLE
-_iphlpapi.IcmpCreateFile.argtypes = []
-_iphlpapi.IcmpCloseHandle.restype = w.BOOL
-_iphlpapi.IcmpCloseHandle.argtypes = [w.HANDLE]
-_iphlpapi.IcmpSendEcho.restype = w.DWORD
-_iphlpapi.IcmpSendEcho.argtypes = [
-    w.HANDLE, ctypes.c_ulong, ctypes.c_char_p, w.WORD,
-    ctypes.c_void_p, ctypes.c_char_p, w.DWORD, w.DWORD,
-]
-_INVALID_HANDLE = ctypes.c_void_p(-1).value
 _PAYLOAD = b"pingtool" * 4
 
+if IS_WINDOWS:
+    import ctypes.wintypes as w
 
-def ping_once(ip, timeout_ms=PING_TIMEOUT_MS):
-    """Send one ICMP echo. Return the round-trip time in ms, or None."""
-    handle = _iphlpapi.IcmpCreateFile()
-    if not handle or handle == _INVALID_HANDLE:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        reply_buf = ctypes.create_string_buffer(ctypes.sizeof(ICMP_ECHO_REPLY) + len(_PAYLOAD) + 8)
-        dest = struct.unpack("<I", socket.inet_aton(ip))[0]
-        count = _iphlpapi.IcmpSendEcho(handle, dest, _PAYLOAD, len(_PAYLOAD), None,
-                                       reply_buf, len(reply_buf), timeout_ms)
-        if count == 0:
+    class IP_OPTION_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("Ttl", ctypes.c_ubyte),
+            ("Tos", ctypes.c_ubyte),
+            ("Flags", ctypes.c_ubyte),
+            ("OptionsSize", ctypes.c_ubyte),
+            ("OptionsData", ctypes.c_void_p),
+        ]
+
+
+    class ICMP_ECHO_REPLY(ctypes.Structure):
+        _fields_ = [
+            ("Address", ctypes.c_ulong),
+            ("Status", ctypes.c_ulong),
+            ("RoundTripTime", ctypes.c_ulong),
+            ("DataSize", ctypes.c_ushort),
+            ("Reserved", ctypes.c_ushort),
+            ("Data", ctypes.c_void_p),
+            ("Options", IP_OPTION_INFORMATION),
+        ]
+
+
+    _iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    _iphlpapi.IcmpCreateFile.restype = w.HANDLE
+    _iphlpapi.IcmpCreateFile.argtypes = []
+    _iphlpapi.IcmpCloseHandle.restype = w.BOOL
+    _iphlpapi.IcmpCloseHandle.argtypes = [w.HANDLE]
+    _iphlpapi.IcmpSendEcho.restype = w.DWORD
+    _iphlpapi.IcmpSendEcho.argtypes = [
+        w.HANDLE, ctypes.c_ulong, ctypes.c_char_p, w.WORD,
+        ctypes.c_void_p, ctypes.c_char_p, w.DWORD, w.DWORD,
+    ]
+    _INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+    def ping_once(ip, timeout_ms=PING_TIMEOUT_MS):
+        """Send one ICMP echo. Return the round-trip time in ms, or None."""
+        handle = _iphlpapi.IcmpCreateFile()
+        if not handle or handle == _INVALID_HANDLE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            reply_buf = ctypes.create_string_buffer(ctypes.sizeof(ICMP_ECHO_REPLY) + len(_PAYLOAD) + 8)
+            dest = struct.unpack("<I", socket.inet_aton(ip))[0]
+            count = _iphlpapi.IcmpSendEcho(handle, dest, _PAYLOAD, len(_PAYLOAD), None,
+                                           reply_buf, len(reply_buf), timeout_ms)
+            if count == 0:
+                return None
+            reply = ICMP_ECHO_REPLY.from_buffer(reply_buf)
+            if reply.Status != 0 or reply.Address != dest:
+                return None
+            return int(reply.RoundTripTime)
+        finally:
+            _iphlpapi.IcmpCloseHandle(handle)
+
+else:
+    _ICMP_SOCKET_OK = True  # False once the kernel refuses ICMP sockets; then use ping(8)
+    _seq_lock = threading.Lock()
+    _seq = 0
+
+    def _icmp_checksum(data):
+        if len(data) % 2:
+            data += b"\0"
+        total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+        total = (total >> 16) + (total & 0xFFFF)
+        total += total >> 16
+        return ~total & 0xFFFF
+
+    def _ping_socket(ip, timeout_ms):
+        """Unprivileged ICMP echo (SOCK_DGRAM), allowed by net.ipv4.ping_group_range.
+        The kernel sets the identifier and only hands this socket its own replies."""
+        global _seq
+        with _seq_lock:
+            _seq = (_seq + 1) & 0xFFFF
+            seq = _seq
+        header = struct.pack("!BBHHH", 8, 0, 0, 0, seq)
+        packet = struct.pack("!BBHHH", 8, 0, _icmp_checksum(header + _PAYLOAD), 0, seq) + _PAYLOAD
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP) as sock:
+            sent = time.perf_counter()
+            deadline = sent + timeout_ms / 1000
+            sock.sendto(packet, (ip, 0))
+            while True:
+                left = deadline - time.perf_counter()
+                if left <= 0 or not select.select([sock], [], [], left)[0]:
+                    return None
+                data, addr = sock.recvfrom(1024)
+                if addr[0] == ip and len(data) >= 8 and data[0] == 0 and \
+                        struct.unpack("!H", data[6:8])[0] == seq:
+                    return max(0, round((time.perf_counter() - sent) * 1000))
+
+    def _ping_command(ip, timeout_ms):
+        try:
+            out = subprocess.run(["ping", "-n", "-c", "1", "-W", str(max(1, round(timeout_ms / 1000))), ip],
+                                 capture_output=True, text=True, timeout=timeout_ms / 1000 + 2).stdout
+        except (OSError, subprocess.TimeoutExpired):
             return None
-        reply = ICMP_ECHO_REPLY.from_buffer(reply_buf)
-        if reply.Status != 0 or reply.Address != dest:
-            return None
-        return int(reply.RoundTripTime)
-    finally:
-        _iphlpapi.IcmpCloseHandle(handle)
+        for part in out.split():
+            if part.startswith("time="):
+                return round(float(part[5:]))
+        return None
+
+    def ping_once(ip, timeout_ms=PING_TIMEOUT_MS):
+        """Send one ICMP echo. Return the round-trip time in ms, or None."""
+        global _ICMP_SOCKET_OK
+        if _ICMP_SOCKET_OK:
+            try:
+                return _ping_socket(ip, timeout_ms)
+            except PermissionError:
+                _ICMP_SOCKET_OK = False
+            except OSError:
+                return None  # e.g. network unreachable
+        return _ping_command(ip, timeout_ms)
 
 
 def ping(ip):
@@ -146,6 +216,19 @@ PORT_PRESETS = {
 # so speed comes from many connects in flight at once rather than a short timeout.
 PORT_SCAN_CONCURRENCY = 2000
 PORT_SCAN_TIMEOUT_S = 0.5  # raised for slow hosts, see PortScanWindow.timeout()
+if not IS_WINDOWS:
+    # Each connect in flight is a file descriptor; stay under the soft limit.
+    try:
+        import resource
+        _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if _soft != resource.RLIM_INFINITY and _soft < PORT_SCAN_CONCURRENCY + 200:
+            _want = PORT_SCAN_CONCURRENCY + 200
+            if _hard == resource.RLIM_INFINITY or _hard >= _want:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (_want, _hard))
+            else:
+                PORT_SCAN_CONCURRENCY = max(100, _hard - 200)
+    except (ImportError, ValueError, OSError):
+        PORT_SCAN_CONCURRENCY = 500
 DETECT_WORKERS = 32
 DETECT_TIMEOUT_S = 1.5
 
@@ -338,16 +421,34 @@ def parse_targets(text):
     return targets
 
 
+def _local_ips():
+    ips = []
+    if not IS_WINDOWS:
+        try:  # "2: wlan0    inet 192.168.1.23/24 brd ..."
+            out = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True,
+                                 text=True, timeout=3).stdout
+            ips = [line.split()[3].split("/")[0] for line in out.splitlines() if len(line.split()) > 3]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        ips += [info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+    except OSError:
+        pass
+    if not ips or all(ip.startswith("127.") for ip in ips):
+        try:  # the address the default route goes out of; sends nothing
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 9))
+                ips.append(s.getsockname()[0])
+        except OSError:
+            pass
+    return ips
+
+
 def local_subnets():
     """The /24 around each local IPv4 address, e.g. 192.168.1.0/24."""
     nets = []
-    try:
-        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-    except OSError:
-        infos = []
-    for info in infos:
-        ip = info[4][0]
-        if ip.startswith(("127.", "169.254.")):
+    for ip in _local_ips():
+        if ip.startswith(("127.", "169.254.", "172.17.")):
             continue
         net = str(ipaddress.ip_network(ip + "/24", strict=False))
         if net not in nets:
@@ -358,13 +459,48 @@ def local_subnets():
 # ------------------------------------------------------------------------ actions
 
 
+# Linux terminals, tried in order after $TERMINAL: (program, args before the command).
+LINUX_TERMINALS = [
+    ("konsole", ["--new-tab", "-p", "tabtitle={title}", "-e"]),
+    ("gnome-terminal", ["--tab", "--title={title}", "--"]),
+    ("ptyxis", ["--tab", "--"]),
+    ("kgx", ["--tab", "--"]),
+    ("xfce4-terminal", ["--tab", "--title={title}", "-x"]),
+    ("kitty", ["--title={title}"]),
+    ("alacritty", ["--title", "{title}", "-e"]),
+    ("wezterm", ["start", "--"]),
+    ("foot", ["--title={title}"]),
+    ("tilix", ["-t", "{title}", "-e"]),
+    ("x-terminal-emulator", ["-T", "{title}", "-e"]),
+    ("xterm", ["-T", "{title}", "-e"]),
+]
+
+
 def open_in_terminal(cmd, title):
-    """New Windows Terminal tab, or a plain console window if wt.exe is missing."""
-    wt_exe = shutil.which("wt.exe")
-    if wt_exe:
-        subprocess.Popen([wt_exe, "-w", "0", "new-tab", "--title", title, *cmd])
-    else:
-        subprocess.Popen(cmd, creationflags=CREATE_NEW_CONSOLE)
+    """Windows: a new Windows Terminal tab, or a console window if wt.exe is missing.
+    Linux: $TERMINAL or the first terminal found in LINUX_TERMINALS."""
+    if IS_WINDOWS:
+        wt_exe = shutil.which("wt.exe")
+        if wt_exe:
+            subprocess.Popen([wt_exe, "-w", "0", "new-tab", "--title", title, *cmd])
+        else:
+            subprocess.Popen(cmd, creationflags=CREATE_NEW_CONSOLE)
+        return
+    # Keep the window open after the command ends so errors stay readable.
+    shell_cmd = ["sh", "-c", '"$@"; echo; printf "[exited] Press Enter to close "; read _', "sh", *cmd]
+    candidates = []
+    env_term = os.environ.get("TERMINAL", "").strip()
+    if env_term:
+        candidates.append((env_term, ["-e"]))
+    candidates += LINUX_TERMINALS
+    for prog, args in candidates:
+        exe = shutil.which(prog)
+        if exe:
+            subprocess.Popen([exe, *(a.format(title=title) for a in args), *shell_cmd],
+                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+    messagebox.showerror(APP_NAME, "No terminal program found. Install konsole, gnome-terminal or xterm, "
+                                   "or set $TERMINAL.")
 
 
 def load_config():
@@ -448,7 +584,11 @@ class App:
         self.btn_wsl = ttk.Button(bottom, text="SSH (WSL)", command=lambda: self.ssh(wsl=True))
         self.btn_web = ttk.Button(bottom, text="Open web page", command=self.open_web)
         self.btn_ports = ttk.Button(bottom, text="Scan ports…", command=self.scan_ports)
+        if not IS_WINDOWS:
+            self.btn_ssh.config(text="SSH")
         for b in (self.btn_ssh, self.btn_wsl, self.btn_web, self.btn_ports):
+            if b is self.btn_wsl and not IS_WINDOWS:
+                continue
             b.pack(side="left", padx=(0, 6))
         self.status = tk.StringVar(value="Enter a subnet, range (192.168.1.10-50), IPs or hostnames and press Scan.")
         ttk.Label(root, textvariable=self.status, padding=(8, 0, 8, 8), foreground="#555").pack(fill="x")
@@ -599,7 +739,7 @@ class App:
         if wsl:
             open_in_terminal(["wsl.exe", "-e", "ssh", *args], f"{title} (WSL)")
         else:
-            open_in_terminal(["ssh.exe", *args], title)
+            open_in_terminal(["ssh.exe" if IS_WINDOWS else "ssh", *args], title)
 
     def scan_ports(self, ip=None):
         ip = ip or self.selected()[0]
@@ -667,9 +807,10 @@ class App:
         m = self.menu
         m.delete(0, "end")
         has_ssh = "normal" if info.get("ssh") else "disabled"
-        m.add_command(label=f"SSH (Terminal)   {self.ssh_target(ip)}", state=has_ssh,
-                      command=lambda: self.ssh(False, ip))
-        m.add_command(label="SSH (WSL)", state=has_ssh, command=lambda: self.ssh(True, ip))
+        m.add_command(label=f"SSH {'(Terminal)' if IS_WINDOWS else ''}   {self.ssh_target(ip)}",
+                      state=has_ssh, command=lambda: self.ssh(False, ip))
+        if IS_WINDOWS:
+            m.add_command(label="SSH (WSL)", state=has_ssh, command=lambda: self.ssh(True, ip))
         m.add_separator()
         if info.get("web"):
             for port, scheme in info["web"]:
@@ -680,7 +821,8 @@ class App:
         m.add_separator()
         m.add_command(label="Scan ports…", command=lambda: self.scan_ports(ip))
         m.add_command(label="Continuous ping in terminal",
-                      command=lambda: open_in_terminal(["ping.exe", "-t", ip], f"ping {ip}"))
+                      command=lambda: open_in_terminal(["ping.exe", "-t", ip] if IS_WINDOWS else ["ping", ip],
+                                                       f"ping {ip}"))
         m.add_command(label="Ping again", command=lambda: self.ping_again(ip))
         m.add_command(label="Copy IP", command=lambda: self.copy("ip"))
         m.add_command(label="Copy name", command=lambda: self.copy("name"))
@@ -877,8 +1019,9 @@ class PortScanWindow:
             url = self.app.web_url(self.ip, port, scheme)
             m.add_command(label=f"Open {url}", command=lambda s=scheme: self.open_url(port, s))
         m.add_separator()
-        m.add_command(label=f"SSH (Terminal) on port {port}", command=lambda: self.app.ssh(False, self.ip, port))
-        m.add_command(label=f"SSH (WSL) on port {port}", command=lambda: self.app.ssh(True, self.ip, port))
+        m.add_command(label=f"SSH{' (Terminal)' if IS_WINDOWS else ''} on port {port}", command=lambda: self.app.ssh(False, self.ip, port))
+        if IS_WINDOWS:
+            m.add_command(label=f"SSH (WSL) on port {port}", command=lambda: self.app.ssh(True, self.ip, port))
         m.add_separator()
         m.add_command(label="Copy ip:port", command=lambda: self.copy(f"{self.ip}:{port}"))
         m.add_command(label="Copy line", command=lambda: self.copy(
@@ -906,10 +1049,11 @@ class PortScanWindow:
 
 
 def main():
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on scaled displays
-    except (AttributeError, OSError):
-        pass
+    if IS_WINDOWS:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on scaled displays
+        except (AttributeError, OSError):
+            pass
     root = tk.Tk()
     App(root)
     root.mainloop()

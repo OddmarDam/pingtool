@@ -1,10 +1,12 @@
 # Ping Tool
 
-A minimal network scanner for Windows: ping a subnet, see which hosts are up,
-then SSH to one or open its web page.
+A minimal network scanner for Windows and Linux: ping a subnet, see which hosts
+are up, then SSH to one or open its web page.
 
-Run it by double-clicking `pingtool.pyw`, or with `pythonw pingtool.pyw`.
-It needs only Python 3 with Tkinter (the standard Windows installer has it).
+- **Windows:** double-click `pingtool.pyw`, or run `pythonw pingtool.pyw`.
+  It needs only Python 3 with Tkinter (the standard Windows installer has it).
+- **Linux:** run `./pingtool.pyw` or `python3 pingtool.pyw`. It needs Python 3
+  with Tkinter (`sudo apt install python3-tk` on Debian/Ubuntu if it is missing).
 
 ## Using it
 
@@ -15,8 +17,11 @@ It needs only Python 3 with Tkinter (the standard Windows installer has it).
 - **Results:** IP, name (reverse DNS), ping time, whether SSH (port 22) is open,
   and the web ports found (443, 80, 8443, 8080, 5001, 5000, 8123).
 - **SSH (Terminal):** opens a Windows Terminal tab running `ssh [user@]ip`.
-- **SSH (WSL):** the same, but runs `ssh` inside the default WSL distro.
-  WSL has its own `~/.ssh`, so keys set up on Windows are not used there.
+  On Linux the button is just **SSH** and opens `$TERMINAL` if set, otherwise
+  the first of Konsole, GNOME Terminal, Ptyxis, Console, Xfce Terminal, kitty,
+  Alacritty, WezTerm, foot, Tilix, `x-terminal-emulator` or xterm it finds.
+- **SSH (WSL):** Windows only. The same, but runs `ssh` inside the default WSL
+  distro. WSL has its own `~/.ssh`, so keys set up on Windows are not used there.
 - **Open web page:** the first open web port in the order above. Right-click to
   choose another one, run a continuous ping in a terminal, ping again or copy
   the IP.
@@ -34,12 +39,16 @@ It needs only Python 3 with Tkinter (the standard Windows installer has it).
   This is slower.
 
 Settings (SSH user, recent targets, window size) are saved in
-`%APPDATA%\pingtool\config.json`.
+`%APPDATA%\pingtool\config.json` on Windows and `~/.config/pingtool/config.json`
+on Linux.
 
 ## How it works
 
 Pings go through the Windows ICMP API (`IcmpSendEcho` in `iphlpapi.dll`), so no
-admin rights are needed and no `ping.exe` processes are started. 128 hosts are
+admin rights are needed and no `ping.exe` processes are started. On Linux they
+use an unprivileged ICMP socket (`SOCK_DGRAM`/`IPPROTO_ICMP`), which the kernel
+allows for the groups in `net.ipv4.ping_group_range` (everyone, on most
+distros); if that is refused, it falls back to running `ping -c 1`. 128 hosts are
 checked at a time; a /24 takes about 2 seconds. Port checks are plain TCP
 connects with a 0.6 second timeout.
 
@@ -47,4 +56,5 @@ The port scan is a full TCP connect (no raw packets, so no admin rights or
 Npcap). Windows takes about 2 seconds to report a closed port because it
 retries after the RST, so the scan keeps 2000 connects in flight with asyncio
 and a 0.5 second timeout (longer for hosts with a slow ping). All 65535 ports
-on a LAN host take about 18 seconds.
+on a LAN host take about 18 seconds. Linux answers a closed port at once, so
+the same scan takes about 4 seconds there.
