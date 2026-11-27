@@ -16,6 +16,11 @@ are up, then SSH to one or open its web page.
   remembers what you scanned before.
 - **Results:** IP, name (reverse DNS), ping time, whether SSH (port 22) is open,
   and the web ports found (443, 80, 8443, 8080, 5001, 5000, 8123).
+- **Search:** type in the box above the list (or press Ctrl+F) to show only the
+  rows that contain every word you type, in the IP, name, ping time, `ssh` or web
+  ports (`nas`, `192.168.1.4`, `ssh`, `8123`, `ssh https`). It filters live while
+  a scan runs and shows how many rows match. Enter or Down jumps into the list;
+  Esc or ✕ clears it. A single match is selected, so Enter then opens it.
 - **SSH (Terminal):** opens a Windows Terminal tab running `ssh [user@]ip`.
   On Linux the button is just **SSH** and opens `$TERMINAL` if set, otherwise
   the first of Konsole, GNOME Terminal, Ptyxis, Console, Xfce Terminal, kitty,

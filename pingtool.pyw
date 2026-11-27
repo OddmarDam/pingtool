@@ -560,6 +560,22 @@ class App:
         ttk.Checkbutton(opts, text="Also find hosts that block ping (slower)",
                         variable=self.deep).pack(side="left")
 
+        search = ttk.Frame(root, padding=(8, 0, 8, 4))
+        search.pack(fill="x")
+        ttk.Label(search, text="Search:").pack(side="left")
+        self.search_text = tk.StringVar()
+        self.search_entry = ttk.Entry(search, textvariable=self.search_text)
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        ttk.Button(search, text="✕", width=3, command=self.clear_search).pack(side="left")
+        self.search_count = tk.StringVar()
+        ttk.Label(search, textvariable=self.search_count, foreground="#555", width=14,
+                  anchor="e").pack(side="left")
+        self.search_text.trace_add("write", lambda *a: self.apply_search())
+        self.search_entry.bind("<Escape>", lambda e: self.clear_search())
+        self.search_entry.bind("<Return>", lambda e: self.focus_first_result())
+        self.search_entry.bind("<Down>", lambda e: self.focus_first_result())
+        root.bind("<Control-f>", lambda e: self.focus_search())
+
         mid = ttk.Frame(root, padding=(8, 0, 8, 0))
         mid.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(mid, columns=[c[0] for c in self.COLUMNS], show="headings",
@@ -609,8 +625,9 @@ class App:
         self.stop_flag.clear()
         self.scanning = True
         self.scan_btn.config(text="Stop")
-        self.tree.delete(*self.tree.get_children())
+        self.tree.delete(*self.hosts)  # includes rows hidden by the search
         self.hosts.clear()
+        self.update_search_count()
         self.update_buttons()
         self.remember(text)
         self.started = time.monotonic()
@@ -705,11 +722,75 @@ class App:
         if self.tree.exists(ip):
             self.tree.item(ip, values=values)
         else:
+            self.tree.insert("", "end", iid=ip, values=values)
+        if self.matches(ip):
             key = int(ipaddress.IPv4Address(ip))
             index = sum(1 for other in self.tree.get_children()
-                        if int(ipaddress.IPv4Address(other)) < key)
-            self.tree.insert("", index, iid=ip, values=values)
+                        if other != ip and int(ipaddress.IPv4Address(other)) < key)
+            self.tree.move(ip, "", index)
+        else:
+            self.tree.detach(ip)
+        self.update_search_count()
         self.update_buttons()
+
+    # ------------------------------------------------------------------ search
+
+    def matches(self, ip):
+        """Every word of the search must appear somewhere in the row (any case)."""
+        words = self.search_text.get().lower().split()
+        if not words:
+            return True
+        info = self.hosts.get(ip, {})
+        text = " ".join(str(v) for v in self.tree.item(ip, "values"))
+        if info.get("ssh"):
+            text += " ssh:22"
+        text += " " + " ".join(f"{s}:{p} :{p}" for p, s in info.get("web", []))
+        text = text.lower()
+        return all(w in text for w in words)
+
+    def apply_search(self):
+        """Show only the matching rows, in IP order; hidden rows are detached, not deleted."""
+        shown = sorted((ip for ip in self.hosts if self.tree.exists(ip) and self.matches(ip)),
+                       key=lambda ip: int(ipaddress.IPv4Address(ip)))
+        visible = set(shown)
+        for ip in self.hosts:
+            if ip not in visible and self.tree.exists(ip):
+                self.tree.detach(ip)
+        for index, ip in enumerate(shown):
+            self.tree.move(ip, "", index)
+        sel = [s for s in self.tree.selection() if s in visible]
+        if tuple(sel) != self.tree.selection():
+            self.tree.selection_set(sel)
+        if len(shown) == 1:
+            self.tree.selection_set(shown[0])
+            self.tree.focus(shown[0])
+        self.update_search_count()
+        self.update_buttons()
+
+    def update_search_count(self):
+        if self.search_text.get().strip():
+            self.search_count.set(f"{len(self.tree.get_children())} of {len(self.hosts)}")
+        else:
+            self.search_count.set("")
+
+    def clear_search(self):
+        self.search_text.set("")
+        self.search_entry.focus_set()
+
+    def focus_search(self):
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+
+    def focus_first_result(self):
+        rows = self.tree.get_children()
+        if not rows:
+            return
+        current = self.tree.selection()
+        row = current[0] if current else rows[0]
+        self.tree.selection_set(row)
+        self.tree.focus(row)
+        self.tree.see(row)
+        self.tree.focus_set()
 
     # ----------------------------------------------------------------- actions
 
