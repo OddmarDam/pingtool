@@ -8,6 +8,9 @@ are up, then SSH to one or open its web page.
 - **Linux:** run `./pingtool.pyw` or `python3 pingtool.pyw`. It needs Python 3
   with Tkinter (`sudo apt install python3-tk` on Debian/Ubuntu if it is missing).
 
+There is also a native Rust version in [`rust/`](rust/README.md) that does the
+same and shares the settings file.
+
 ## Using it
 
 - **Hosts:** a subnet (`192.168.1.0/24`), a range (`192.168.1.10-50` or
