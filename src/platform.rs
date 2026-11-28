@@ -25,7 +25,8 @@ fn which(prog: &str) -> Option<PathBuf> {
     })
 }
 
-/// Linux terminals, tried in order after $TERMINAL: (program, args before the command).
+/// Known Linux terminals: (program, args before the command). Also the fallback
+/// order when no default terminal is set.
 #[cfg(not(windows))]
 const LINUX_TERMINALS: &[(&str, &[&str])] = &[
     ("konsole", &["--new-tab", "-p", "tabtitle={title}", "-e"]),
@@ -42,8 +43,67 @@ const LINUX_TERMINALS: &[(&str, &[&str])] = &[
     ("xterm", &["-T", "{title}", "-e"]),
 ];
 
+/// The args a terminal needs before the command; "-e" for one we don't know.
+#[cfg(not(windows))]
+fn terminal_args(prog: &str) -> Vec<&'static str> {
+    let name = std::path::Path::new(prog).file_name().and_then(|n| n.to_str()).unwrap_or(prog);
+    LINUX_TERMINALS
+        .iter()
+        .find(|(p, _)| *p == name)
+        .map_or_else(|| vec!["-e"], |(_, a)| a.to_vec())
+}
+
+/// The terminals the user chose, most specific first: $TERMINAL, the desktop's
+/// setting (KDE System Settings → Default Applications, or GNOME's), the
+/// xdg-terminal-exec standard, and Debian's x-terminal-emulator alternative.
+/// Each entry is (program, args before the command).
+#[cfg(not(windows))]
+fn preferred_terminals() -> Vec<(String, Vec<String>)> {
+    fn add(out: &mut Vec<(String, Vec<String>)>, prog: &str) {
+        let prog = prog.trim().trim_matches(|c| c == '\'' || c == '"');
+        // The setting may carry options ("konsole --profile x"): keep just the program.
+        let Some(prog) = prog.split_whitespace().next() else { return };
+        if !out.iter().any(|(p, _)| p == prog) {
+            out.push((prog.to_string(), terminal_args(prog).iter().map(|a| a.to_string()).collect()));
+        }
+    }
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    if let Ok(t) = std::env::var("TERMINAL") {
+        add(&mut out, &t);
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase();
+    if desktop.contains("KDE") {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        if let Some(text) = config.and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok())
+            && let Some(app) = text.lines().find_map(|l| l.trim().strip_prefix("TerminalApplication="))
+        {
+            add(&mut out, app);
+        }
+    }
+    if (desktop.contains("GNOME") || desktop.contains("UNITY") || desktop.contains("CINNAMON"))
+        && let Ok(o) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.default-applications.terminal", "exec"])
+            .stderr(Stdio::null())
+            .output()
+    {
+        add(&mut out, &String::from_utf8_lossy(&o.stdout));
+    }
+    if which("xdg-terminal-exec").is_some() && !out.iter().any(|(p, _)| p == "xdg-terminal-exec") {
+        out.push(("xdg-terminal-exec".into(), Vec::new()));
+    }
+    // x-terminal-emulator is a symlink to the real terminal: use that one's options.
+    if let Some(real) = which("x-terminal-emulator").and_then(|p| std::fs::canonicalize(p).ok()) {
+        add(&mut out, &real.to_string_lossy());
+    }
+    out
+}
+
 /// Windows: a new Windows Terminal tab, or a console window if wt.exe is missing.
-/// Linux: $TERMINAL or the first terminal found in LINUX_TERMINALS.
+/// Linux: the default terminal (see preferred_terminals), else the first one
+/// found in LINUX_TERMINALS.
 pub fn open_in_terminal(cmd: &[String], title: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -67,15 +127,11 @@ pub fn open_in_terminal(cmd: &[String], title: &str) -> Result<(), String> {
             "sh".into(),
         ];
         shell.extend(cmd.iter().cloned());
-        let env_term = std::env::var("TERMINAL").unwrap_or_default();
-        let env_term = env_term.trim();
-        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-        if !env_term.is_empty() {
-            candidates.push((env_term, &["-e"]));
-        }
-        candidates.extend_from_slice(LINUX_TERMINALS);
+        let mut candidates = preferred_terminals();
+        candidates.extend(LINUX_TERMINALS.iter().map(|(p, a)| (p.to_string(), a.iter().map(|s| s.to_string()).collect())));
         for (prog, args) in candidates {
-            if let Some(exe) = which(prog) {
+            let exe = if prog.contains('/') { Some(PathBuf::from(&prog)).filter(|p| p.is_file()) } else { which(&prog) };
+            if let Some(exe) = exe {
                 let args: Vec<String> = args.iter().map(|a| a.replace("{title}", title)).collect();
                 return Command::new(exe)
                     .args(args)
@@ -155,4 +211,24 @@ pub fn cfg_push_recent(cfg: &mut Map<String, Value>, key: &str, item: &str, keep
     list.insert(0, item.to_string());
     list.truncate(keep);
     cfg.insert(key.into(), Value::from(list));
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_choice() {
+        assert_eq!(terminal_args("/usr/bin/kitty"), ["--title={title}"]);
+        assert_eq!(terminal_args("konsole"), ["--new-tab", "-p", "tabtitle={title}", "-e"]);
+        assert_eq!(terminal_args("someterm"), ["-e"]);
+        println!("preferred: {:?}", preferred_terminals());
+    }
+
+    /// Opens a real terminal window: `cargo test -- --ignored open_terminal`
+    #[test]
+    #[ignore]
+    fn open_terminal() {
+        open_in_terminal(&["echo".into(), "Ping Tool terminal test: this is where ssh would run".into()], "Ping Tool test").unwrap();
+    }
 }

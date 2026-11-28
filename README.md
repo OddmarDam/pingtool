@@ -33,9 +33,11 @@ hasn't been tested yet.
   ports (`nas`, `192.168.1.4`, `ssh`, `8123`, `ssh https`). It filters live while
   a scan runs and shows how many rows match. Enter or Down moves into the list;
   Esc or **Clear** empties it. A single match is selected, so Enter then opens it.
-- **SSH:** opens a terminal running `ssh [user@]ip`: `$TERMINAL` if set,
-  otherwise the first of Konsole, GNOME Terminal, Ptyxis, Console, Xfce Terminal,
-  kitty, Alacritty, WezTerm, foot, Tilix, `x-terminal-emulator` or xterm found.
+- **SSH:** opens your default terminal running `ssh [user@]ip`: `$TERMINAL` if
+  set, else the desktop's choice (KDE: System Settings → Default Applications →
+  Terminal emulator; GNOME's setting on GNOME), else `xdg-terminal-exec` or
+  `x-terminal-emulator`, else the first of Konsole, GNOME Terminal, Ptyxis,
+  Console, Xfce Terminal, kitty, Alacritty, WezTerm, foot, Tilix or xterm found.
   On Windows it is **SSH (Terminal)**, a Windows Terminal tab, and **SSH (WSL)**
   runs `ssh` inside the default WSL distro (WSL has its own `~/.ssh`).
 - **Open web page:** the first open web port in the order above. Right-click a
