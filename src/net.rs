@@ -287,7 +287,7 @@ pub fn service_name(port: u16) -> String {
 /// How many connects the port scan keeps in flight. Windows waits ~2 s before
 /// reporting a closed port (it retries after the RST), so speed comes from many
 /// connects at once rather than a short timeout. Linux hears the RST at once, and
-/// bigger bursts only make hosts drop SYNs (a DS923+ lost DSM's 5000/5001 at 2000),
+/// bigger bursts only make hosts drop SYNs (a Synology NAS lost DSM's 5000/5001 at 2000),
 /// so it uses fewer. Each one is a file descriptor, so on Unix the soft limit is
 /// raised (or the number lowered) to fit.
 pub fn port_scan_concurrency() -> usize {
@@ -698,11 +698,11 @@ mod tests {
         assert!(parse_ports("").is_err());
     }
 
-    /// Against the real LAN: `LAN_HOST=192.168.1.4 cargo test --release -- --ignored --nocapture`
+    /// Against a real host on the LAN: `LAN_HOST=<ip> cargo test --release -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn lan() {
-        let host: Ipv4Addr = std::env::var("LAN_HOST").unwrap_or("192.168.1.4".into()).parse().unwrap();
+        let host: Ipv4Addr = std::env::var("LAN_HOST").expect("set LAN_HOST to an IP on your LAN").parse().unwrap();
         println!("subnets {:?}", local_subnets());
         println!("ping {host} {:?}, 127.0.0.1 {:?}", ping(host), ping(Ipv4Addr::LOCALHOST));
         println!("name {:?}", reverse_name(host));

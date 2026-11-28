@@ -4,6 +4,12 @@ A minimal network scanner for Linux and Windows: ping a subnet, see which hosts
 are up, then SSH to one or open its web page. One native program, written in
 Rust (egui), with no runtime to install.
 
+## Download
+
+Ready-made programs for Linux and Windows (x86-64) are on the
+[Releases](https://github.com/OddmarDam/pingtool/releases) page: unpack and run
+`pingtool` or `pingtool.exe`. On Linux, `chmod +x pingtool` if needed.
+
 ## Build and run
 
 ```sh
@@ -87,6 +93,6 @@ only offers TLS 1.0/1.1 (old printers, switches) shows up as unidentified.
 - `src/platform.rs`: terminals, browser, config file.
 
 Tests: `cargo test`. Against the LAN:
-`LAN_HOST=192.168.1.4 cargo test --release -- --ignored --nocapture`.
+`LAN_HOST=<ip of a host on your LAN> cargo test --release -- --ignored --nocapture`.
 
 The earlier Python/Tkinter version (`pingtool.pyw`) is in the git history.

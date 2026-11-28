@@ -2,6 +2,9 @@
 name = "pingtool"
 version = "0.1.0"
 edition = "2024"
+description = "Minimal LAN scanner: ping a subnet, SSH to hosts or open their web pages, scan ports"
+license = "MIT"
+repository = "https://github.com/OddmarDam/pingtool"
 
 [dependencies]
 dns-lookup = "4.0.2"
