@@ -15,7 +15,6 @@ use crate::net::{self, Kind, SSH_PORT, WEB_PORTS};
 use crate::platform::{self, IS_WINDOWS, cfg_bool, cfg_list, cfg_push_recent, cfg_str};
 
 pub const APP_NAME: &str = "Ping Tool";
-const WORKERS: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct Host {
@@ -150,7 +149,7 @@ impl App {
             .unwrap_or_else(|| "192.168.1.0/24".into());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .max_blocking_threads(WORKERS * 2)
+            .max_blocking_threads(net::MAX_WORKERS * 2)
             .build()
             .expect("tokio runtime");
         let autoscan = !arg_target.trim().is_empty();
@@ -220,7 +219,7 @@ impl App {
                 Err(e) => return notify.send(Event::Error { generation, msg: e.to_string() }),
             };
             notify.send(Event::Start { generation, total: targets.len() });
-            let sem = Arc::new(tokio::sync::Semaphore::new(WORKERS));
+            let sem = Arc::new(tokio::sync::Semaphore::new(net::scan_workers()));
             let mut tasks = tokio::task::JoinSet::new();
             for (ip, name) in targets {
                 let permit = sem.clone().acquire_owned().await.expect("semaphore");

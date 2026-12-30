@@ -72,8 +72,10 @@ Pings need no root or admin rights. On Linux they use an unprivileged ICMP
 socket (`SOCK_DGRAM`/`IPPROTO_ICMP`), which the kernel allows for the groups in
 `net.ipv4.ping_group_range` (everyone, on most distros); if that is refused, it
 falls back to running `ping -c 1`. On Windows they go through the ICMP API
-(`IcmpSendEcho` in `iphlpapi.dll`). 128 hosts are checked at a time; a /24 takes
-about 2 seconds. Port checks are plain TCP connects with a 0.6 second timeout.
+(`IcmpSendEcho` in `iphlpapi.dll`). Up to 256 hosts are checked at a time; a
+/24 takes about 2 seconds. Port checks are plain TCP connects with a 0.6 second
+timeout. On Linux the open-file limit is raised to fit, or fewer hosts are checked at
+a time when that is not allowed.
 
 The port scan is a full TCP connect (no raw packets). On Linux it keeps 500
 connects in flight: a closed port is refused at once, and bigger bursts made a

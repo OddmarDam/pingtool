@@ -284,6 +284,52 @@ pub fn service_name(port: u16) -> String {
         .unwrap_or_default()
 }
 
+/// Raises this process's soft limit on open files to `need` if it is lower and the hard limit
+/// allows it. Returns the limit now in force.
+#[cfg(unix)]
+fn file_limit(need: usize) -> usize {
+    unsafe {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return 1024;
+        }
+        let want = (need as libc::rlim_t).min(lim.rlim_max);
+        if lim.rlim_cur < want {
+            let new = libc::rlimit { rlim_cur: want, rlim_max: lim.rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &new) == 0 {
+                lim.rlim_cur = want;
+            }
+        }
+        usize::try_from(lim.rlim_cur).unwrap_or(usize::MAX)
+    }
+}
+
+/// Files left for everything but the scan itself (window, runtime, other scans).
+const SPARE_FILES: usize = 200;
+
+/// The most hosts checked at a time.
+pub const MAX_WORKERS: usize = 256;
+
+/// How many hosts to check at a time. Each may need a socket for SSH and every web port at
+/// once, and a connect that finds no free file would look like a closed port, so on Unix the
+/// soft limit is raised (or the number lowered) to fit.
+pub fn scan_workers() -> usize {
+    #[cfg(unix)]
+    {
+        workers_for(file_limit(MAX_WORKERS * FILES_PER_HOST + SPARE_FILES))
+    }
+    #[cfg(not(unix))]
+    MAX_WORKERS
+}
+
+#[cfg(unix)]
+const FILES_PER_HOST: usize = WEB_PORTS.len() + 1;
+
+#[cfg(unix)]
+fn workers_for(files: usize) -> usize {
+    (files.saturating_sub(SPARE_FILES) / FILES_PER_HOST).clamp(8, MAX_WORKERS)
+}
+
 /// How many connects the port scan keeps in flight. Windows waits ~2 s before
 /// reporting a closed port (it retries after the RST), so speed comes from many
 /// connects at once rather than a short timeout. Linux hears the RST at once, and
@@ -291,33 +337,13 @@ pub fn service_name(port: u16) -> String {
 /// so it uses fewer. Each one is a file descriptor, so on Unix the soft limit is
 /// raised (or the number lowered) to fit.
 pub fn port_scan_concurrency() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        #[cfg(unix)]
+    #[cfg(unix)]
+    {
         const WANT: usize = 500;
-        #[cfg(not(unix))]
-        const WANT: usize = 2000;
-        #[cfg(unix)]
-        unsafe {
-            let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
-                return 500;
-            }
-            let need = (WANT + 200) as libc::rlim_t;
-            if lim.rlim_cur == libc::RLIM_INFINITY || lim.rlim_cur >= need {
-                return WANT;
-            }
-            if lim.rlim_max == libc::RLIM_INFINITY || lim.rlim_max >= need {
-                let new = libc::rlimit { rlim_cur: need, rlim_max: lim.rlim_max };
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &new) == 0 {
-                    return WANT;
-                }
-            }
-            (lim.rlim_cur as usize).saturating_sub(200).max(100)
-        }
-        #[cfg(not(unix))]
-        WANT
-    })
+        file_limit(WANT + SPARE_FILES).saturating_sub(SPARE_FILES).clamp(100, WANT)
+    }
+    #[cfg(not(unix))]
+    2000
 }
 
 /// TCP connect scan. Calls on_open(port) for each open port and on_checked() once per port.
@@ -728,6 +754,17 @@ mod tests {
         for p in open.iter().take(12) {
             println!("  {p:>5} {:<20} {:?}", service_name(*p), detect_service(host, *p).await);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workers_fit_the_file_limit() {
+        assert_eq!(workers_for(usize::MAX), MAX_WORKERS);
+        assert_eq!(workers_for(MAX_WORKERS * FILES_PER_HOST + SPARE_FILES), MAX_WORKERS);
+        assert_eq!(workers_for(1024), 103);
+        assert_eq!(workers_for(64), 8);
+        let n = scan_workers();
+        assert!((8..=MAX_WORKERS).contains(&n));
     }
 
     #[test]
