@@ -305,6 +305,7 @@ fn file_limit(need: usize) -> usize {
 }
 
 /// Files left for everything but the scan itself (window, runtime, other scans).
+#[cfg(unix)]
 const SPARE_FILES: usize = 200;
 
 /// The most hosts checked at a time.
